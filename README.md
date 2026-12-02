@@ -85,7 +85,7 @@ The action also always runs `adb uninstall` before `adb install -t` (never `adb 
 - **API 27–33 only:** API 30 is the default and measured most reliable. API 34+ `x86_64` emulator images do not expose camera ID 0, which prevents ARCore from opening a session.
 - **~1 fps rendering (`-gpu guest`):** Software `guest` rendering draws both the camera feed and 3D models (unlike `swiftshader_indirect`, which leaves 3D views blank), at roughly one frame per second. Give models 30–45 s from launch (`hold-seconds: 25` after ARCore initializes).
 - **No real Depth API or Geospatial API:** The emulator has no real depth sensor or VPS/GPS environment. Features that strictly require live Depth or Geospatial fail unless you replay a recorded dataset that includes those tracks.
-- **An emulator does not replace a real phone.** Use this action to catch crashes, session startup regressions, and broken placement on every PR; still validate lighting, tracking quality, and performance on physical hardware before shipping.
+- **An emulator does not replace a real phone.** Use this action to catch crashes and ARCore session startup regressions on every PR (and broken placement, when you replay a recorded session through `command`); still validate lighting, tracking quality, and performance on physical hardware before shipping.
 
 ## Versioning
 
