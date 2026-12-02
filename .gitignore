@@ -1,0 +1,10 @@
+# Gradle / Android build outputs
+.gradle/
+build/
+local.properties
+*.apk
+
+# OS / editor noise
+.DS_Store
+.idea/
+*.iml

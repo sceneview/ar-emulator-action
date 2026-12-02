@@ -1,0 +1,248 @@
+name: 'ARCore Emulator Test'
+description: 'Test any Android ARCore app on a GitHub-hosted x86_64 emulator with virtualscene camera, ARCore sideload, screenshot proof, and pass/fail/infra verdicts.'
+author: 'SceneView'
+
+branding:
+  icon: 'box'
+  color: 'blue'
+
+inputs:
+  app-apk:
+    description: 'Path to the Android debug APK to test (must support x86_64 ABI).'
+    required: true
+  test-apk:
+    description: 'Optional path to an Android instrumentation test APK (androidTest).'
+    required: false
+    default: ''
+  package:
+    description: 'Android applicationId. Read automatically from app-apk with aapt2 if omitted.'
+    required: false
+    default: ''
+  launch-activity:
+    description: 'Activity to launch (e.g. .MainActivity or com.example/.ArActivity). Detected automatically if omitted.'
+    required: false
+    default: ''
+  command:
+    description: 'Optional shell command that replaces the default launch, tracking check, and hold. Receives APP_APK, TEST_APK, APK_DIR, APP_PACKAGE, LAUNCH_ACTIVITY, AR_OUT, and HOLD_SECONDS.'
+    required: false
+    default: ''
+  api-level:
+    description: 'Android API level for the x86_64 emulator image (27-33 supported; 30 is measured most reliable; 34+ lacks camera ID 0).'
+    required: false
+    default: '30'
+  hold-seconds:
+    description: 'Seconds to keep the app running after ARCore initializes before capturing last-frame.png (guest GPU renders at ~1 fps).'
+    required: false
+    default: '25'
+  arcore-version:
+    description: 'Google Play Services for AR release version to download at runtime from google-ar/arcore-android-sdk (or "latest").'
+    required: false
+    default: '1.57.0'
+  fail-on-infra:
+    description: 'Fail the job when infrastructure errors occur twice instead of warning "not measured".'
+    required: false
+    default: 'false'
+  artifact-name:
+    description: 'Name of the uploaded GitHub Actions artifact containing last-frame.png and logcat.txt.'
+    required: false
+    default: 'ar-emulator-results'
+
+outputs:
+  verdict:
+    description: 'Final verdict: pass, fail, or infra.'
+    value: ${{ steps.final.outputs.verdict }}
+  artifact-dir:
+    description: 'Absolute path to the output directory containing last-frame.png, logcat.txt, and diagnostics.'
+    value: ${{ steps.prep.outputs.artifact-dir }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Validate inputs and prepare workspace
+      id: prep
+      shell: bash
+      env:
+        INPUT_APP_APK: ${{ inputs.app-apk }}
+        INPUT_TEST_APK: ${{ inputs.test-apk }}
+        INPUT_API_LEVEL: ${{ inputs.api-level }}
+        INPUT_HOLD_SECONDS: ${{ inputs.hold-seconds }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        chmod +x "$ACTION_PATH"/scripts/*.sh
+
+        if [[ ! -f "$INPUT_APP_APK" ]]; then
+          echo "::error::app-apk not found: $INPUT_APP_APK"
+          exit 1
+        fi
+        APP_APK_ABS="$(cd "$(dirname "$INPUT_APP_APK")" && pwd)/$(basename "$INPUT_APP_APK")"
+
+        TEST_APK_ABS=""
+        if [[ -n "$INPUT_TEST_APK" ]]; then
+          if [[ ! -f "$INPUT_TEST_APK" ]]; then
+            echo "::error::test-apk not found: $INPUT_TEST_APK"
+            exit 1
+          fi
+          TEST_APK_ABS="$(cd "$(dirname "$INPUT_TEST_APK")" && pwd)/$(basename "$INPUT_TEST_APK")"
+        fi
+
+        if ! [[ "$INPUT_API_LEVEL" =~ ^[0-9]+$ ]]; then
+          echo "::error::api-level must be an integer (got: $INPUT_API_LEVEL)"
+          exit 1
+        fi
+        if (( INPUT_API_LEVEL < 27 || INPUT_API_LEVEL > 33 )); then
+          echo "::warning::api-level=$INPUT_API_LEVEL is outside the supported 27-33 range (API 34+ x86_64 images lack camera ID 0)."
+        fi
+
+        if ! [[ "$INPUT_HOLD_SECONDS" =~ ^[0-9]+$ ]]; then
+          echo "::error::hold-seconds must be a non-negative integer (got: $INPUT_HOLD_SECONDS)"
+          exit 1
+        fi
+
+        ARTIFACT_DIR="${RUNNER_TEMP}/ar-emulator-out"
+        ATTEMPT1_DIR="${RUNNER_TEMP}/ar-emulator-out-attempt1"
+        rm -rf "$ARTIFACT_DIR" "$ATTEMPT1_DIR"
+        mkdir -p "$ARTIFACT_DIR"
+
+        echo "app-apk=$APP_APK_ABS" >> "$GITHUB_OUTPUT"
+        echo "test-apk=$TEST_APK_ABS" >> "$GITHUB_OUTPUT"
+        echo "artifact-dir=$ARTIFACT_DIR" >> "$GITHUB_OUTPUT"
+        echo "attempt1-dir=$ATTEMPT1_DIR" >> "$GITHUB_OUTPUT"
+
+    - name: Enable KVM
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if [[ -e /dev/kvm ]]; then
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+        else
+          echo "::warning::/dev/kvm is not available on this runner; emulator boot may fail or time out."
+        fi
+
+    - name: Run AR test on emulator (attempt 1)
+      id: run1
+      continue-on-error: true
+      uses: ReactiveCircus/android-emulator-runner@v2
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        AR_OUT: ${{ steps.prep.outputs.artifact-dir }}
+        APP_APK: ${{ steps.prep.outputs.app-apk }}
+        TEST_APK: ${{ steps.prep.outputs.test-apk }}
+        APP_PACKAGE: ${{ inputs.package }}
+        LAUNCH_ACTIVITY: ${{ inputs.launch-activity }}
+        AR_COMMAND: ${{ inputs.command }}
+        HOLD_SECONDS: ${{ inputs.hold-seconds }}
+        ARCORE_VERSION: ${{ inputs.arcore-version }}
+        GITHUB_TOKEN: ${{ github.token }}
+      with:
+        api-level: ${{ inputs.api-level }}
+        target: google_apis
+        arch: x86_64
+        profile: pixel_6
+        emulator-options: -no-window -gpu guest -camera-back virtualscene -camera-front emulated -no-snapshot -noaudio -no-boot-anim -memory 6144
+        disable-animations: true
+        script: bash "$ACTION_PATH/scripts/run-attempt.sh"
+
+    - name: Classify attempt 1
+      id: kind1
+      shell: bash
+      env:
+        AR_OUT: ${{ steps.prep.outputs.artifact-dir }}
+        ATTEMPT_OUTCOME: ${{ steps.run1.outcome }}
+      run: bash "${{ github.action_path }}/scripts/classify-attempt.sh"
+
+    - name: Preserve attempt 1 diagnostics before retry
+      if: steps.kind1.outputs.verdict == 'infra'
+      shell: bash
+      env:
+        AR_OUT: ${{ steps.prep.outputs.artifact-dir }}
+        ATTEMPT1_DIR: ${{ steps.prep.outputs.attempt1-dir }}
+      run: |
+        mv "$AR_OUT" "$ATTEMPT1_DIR" 2>/dev/null || true
+        mkdir -p "$AR_OUT"
+
+    - name: Run AR test on emulator (retry after infra failure)
+      id: run2
+      if: steps.kind1.outputs.verdict == 'infra'
+      continue-on-error: true
+      uses: ReactiveCircus/android-emulator-runner@v2
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        AR_OUT: ${{ steps.prep.outputs.artifact-dir }}
+        APP_APK: ${{ steps.prep.outputs.app-apk }}
+        TEST_APK: ${{ steps.prep.outputs.test-apk }}
+        APP_PACKAGE: ${{ inputs.package }}
+        LAUNCH_ACTIVITY: ${{ inputs.launch-activity }}
+        AR_COMMAND: ${{ inputs.command }}
+        HOLD_SECONDS: ${{ inputs.hold-seconds }}
+        ARCORE_VERSION: ${{ inputs.arcore-version }}
+        GITHUB_TOKEN: ${{ github.token }}
+      with:
+        api-level: ${{ inputs.api-level }}
+        target: google_apis
+        arch: x86_64
+        profile: pixel_6
+        emulator-options: -no-window -gpu guest -camera-back virtualscene -camera-front emulated -no-snapshot -noaudio -no-boot-anim -memory 6144
+        disable-animations: true
+        script: bash "$ACTION_PATH/scripts/run-attempt.sh"
+
+    - name: Classify attempt 2
+      id: kind2
+      if: steps.kind1.outputs.verdict == 'infra'
+      shell: bash
+      env:
+        AR_OUT: ${{ steps.prep.outputs.artifact-dir }}
+        ATTEMPT_OUTCOME: ${{ steps.run2.outcome }}
+      run: bash "${{ github.action_path }}/scripts/classify-attempt.sh"
+
+    - name: Resolve final verdict
+      id: final
+      if: always() && steps.prep.outcome == 'success'
+      shell: bash
+      env:
+        V1: ${{ steps.kind1.outputs.verdict }}
+        V2: ${{ steps.kind2.outputs.verdict }}
+        AR_OUT: ${{ steps.prep.outputs.artifact-dir }}
+        ATTEMPT1_DIR: ${{ steps.prep.outputs.attempt1-dir }}
+      run: |
+        if [[ -d "$ATTEMPT1_DIR" ]]; then
+          mv "$ATTEMPT1_DIR" "$AR_OUT/attempt1" 2>/dev/null || true
+        fi
+        if [[ -n "$V2" ]]; then
+          echo "verdict=$V2" >> "$GITHUB_OUTPUT"
+          echo "attempts=2" >> "$GITHUB_OUTPUT"
+        elif [[ -n "$V1" ]]; then
+          echo "verdict=$V1" >> "$GITHUB_OUTPUT"
+          echo "attempts=1" >> "$GITHUB_OUTPUT"
+        else
+          echo "verdict=infra" >> "$GITHUB_OUTPUT"
+          echo "attempts=1" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Upload screenshot and logs
+      id: upload
+      if: always() && steps.prep.outcome == 'success'
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact-name }}
+        retention-days: 14
+        overwrite: true
+        if-no-files-found: ignore
+        path: ${{ steps.prep.outputs.artifact-dir }}
+
+    - name: Write job summary and enforce verdict
+      if: always() && steps.prep.outcome == 'success'
+      shell: bash
+      env:
+        FINAL_VERDICT: ${{ steps.final.outputs.verdict }}
+        ATTEMPTS: ${{ steps.final.outputs.attempts }}
+        AR_OUT: ${{ steps.prep.outputs.artifact-dir }}
+        API_LEVEL: ${{ inputs.api-level }}
+        ARCORE_VERSION: ${{ inputs.arcore-version }}
+        HOLD_SECONDS: ${{ inputs.hold-seconds }}
+        FAIL_ON_INFRA: ${{ inputs.fail-on-infra }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+      run: bash "${{ github.action_path }}/scripts/write-summary.sh"
