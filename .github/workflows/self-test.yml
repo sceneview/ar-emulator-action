@@ -1,0 +1,79 @@
+name: Self-test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint action scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Syntax check (bash -n)
+        run: bash -n scripts/*.sh
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh
+
+  build-test-app:
+    name: Build minimal ARCore test app
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.9.2'
+      - name: Assemble debug APK
+        run: gradle -p test-app :app:assembleDebug --console=plain
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-app-debug-apk
+          retention-days: 3
+          if-no-files-found: error
+          path: test-app/app/build/outputs/apk/debug/app-debug.apk
+
+  self-test:
+    name: Run action on test app
+    needs: [lint, build-test-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: test-app-debug-apk
+          path: apks
+      - name: Test ARCore app on emulator
+        id: ar
+        uses: ./
+        with:
+          app-apk: apks/app-debug.apk
+          artifact-name: self-test-ar-results
+      - name: Verify action outputs
+        env:
+          VERDICT: ${{ steps.ar.outputs.verdict }}
+          ARTIFACT_DIR: ${{ steps.ar.outputs.artifact-dir }}
+        run: |
+          echo "verdict=$VERDICT"
+          echo "artifact-dir=$ARTIFACT_DIR"
+          test -n "$VERDICT"
+          test -d "$ARTIFACT_DIR"
+          if [[ "$VERDICT" == "pass" ]]; then
+            test -s "$ARTIFACT_DIR/last-frame.png"
+            test -s "$ARTIFACT_DIR/logcat.txt"
+          fi
